@@ -7,6 +7,8 @@ which undecided grants fall back to revocation.
 
 from __future__ import annotations
 
+from datetime import timedelta
+
 CONFIRM = "confirm"
 REVOKE = "revoke"
 VALID_DECISIONS = (CONFIRM, REVOKE)
@@ -25,12 +27,15 @@ def build_cycle(grants, policy, now) -> dict:
     kept = [dict(grant) for grant in grants]
     assignments = {}
     for grant in kept:
+        # Raises when no reviewer can be made responsible for the grant:
+        # a cycle must never carry an unassigned permission.
         assignments[grant["id"]] = assign_reviewer(grant, reviewers)
     return {
         "id": policy.get("id", "cycle"),
         "grants": kept,
         "reviewers": reviewers,
         "window_days": window_days,
+        "deadline": now + timedelta(days=window_days),
         "assignments": assignments,
         "decisions": {},
         "status": "open",
@@ -41,18 +46,26 @@ def assign_reviewer(grant, reviewers) -> str:
     """Return the reviewer responsible for one grant.
 
     A grant may carry a preferred reviewer; otherwise the first reviewer
-    from the cycle list is used.
+    from the cycle list is used.  A grant without any possible reviewer is
+    a configuration error, never a silent empty assignment.
     """
     preferred = grant.get("reviewer")
     if preferred:
         return preferred
     if reviewers:
         return reviewers[0]
-    return ""
+    raise ValueError(
+        f"grant {grant.get('id')} cannot be assigned: no reviewer available"
+    )
 
 
 def decide(grant, decision, reviewer, now) -> dict:
-    """Record one review decision and return its audit record."""
+    """Build one review decision audit record.
+
+    This only validates and shapes the record; use :func:`record_decision`
+    to attach it to a cycle, which enforces single-review and reviewer
+    ownership rules.
+    """
     if decision not in VALID_DECISIONS:
         raise ValueError(f"unknown decision: {decision}")
     if not reviewer or not str(reviewer).strip():
@@ -65,18 +78,57 @@ def decide(grant, decision, reviewer, now) -> dict:
     }
 
 
+def record_decision(cycle, grant, decision, reviewer, now) -> dict:
+    """Record a review decision on a grant inside a cycle.
+
+    Enforces the review contract on top of :func:`decide`:
+
+    * the grant must belong to the cycle;
+    * the reviewer must be the reviewer assigned to that grant;
+    * a grant can only be reviewed once -- a second decision on the same
+      grant is rejected instead of overwriting the first one.
+
+    The audit record is stored on the cycle and returned.
+    """
+    gid = grant["id"]
+    grant_ids = {item["id"] for item in cycle.get("grants", [])}
+    if gid not in grant_ids:
+        raise ValueError(f"grant {gid} is not part of cycle {cycle.get('id')}")
+
+    assigned = (cycle.get("assignments") or {}).get(gid)
+    if not assigned:
+        raise ValueError(f"grant {gid} has no reviewer")
+    if reviewer != assigned:
+        raise ValueError(
+            f"grant {gid} is assigned to {assigned}, not {reviewer}"
+        )
+
+    decisions = cycle.setdefault("decisions", {})
+    if gid in decisions:
+        raise ValueError(f"grant {gid} has already been reviewed")
+
+    record = decide(grant, decision, reviewer, now)
+    decisions[gid] = record
+    return record
+
+
 def is_expired(cycle, now) -> bool:
-    """Return whether the cycle deadline has been passed at now."""
+    """Return whether the cycle deadline has been reached at now."""
     deadline = cycle.get("deadline")
     if deadline is None:
         return False
-    return now > deadline
+    return now >= deadline
 
 
 def finalize(cycle, now) -> dict:
-    """Close a cycle and split grants into confirmed, revoked and pending.
+    """Split grants into confirmed, revoked and pending at now.
 
-    Grants without a decision are revoked once the cycle is expired.
+    Explicit decisions are honoured on both sides of the deadline:
+    confirmed grants stay confirmed and revoked grants stay revoked.
+    Grants without a decision remain pending while the cycle is still
+    open; once the deadline is reached they default to revocation, so an
+    expired cycle leaves nothing pending and the confirmed and revoked
+    sets are disjoint and cover every grant.
     """
     grants = cycle.get("grants", [])
     decisions = cycle.get("decisions") or {}
@@ -84,25 +136,28 @@ def finalize(cycle, now) -> dict:
     confirmed = []
     revoked = []
     pending = []
+    trail = []
     for grant in grants:
         gid = grant["id"]
         record = decisions.get(gid)
-        if record is not None and record.get("decision") == CONFIRM:
-            confirmed.append(gid)
-        elif record is not None:
-            revoked.append(gid)
+        if record is not None:
+            trail.append(record)
+            if record.get("decision") == CONFIRM:
+                confirmed.append(gid)
+            else:
+                revoked.append(gid)
         elif expired:
-            pending.append(gid)
+            # Deadline passed with no decision: default revocation.
+            revoked.append(gid)
         else:
             pending.append(gid)
-    if expired:
-        revoked.extend(confirmed)
     return {
         "cycle_id": cycle.get("id"),
         "confirmed": confirmed,
         "revoked": revoked,
         "pending": pending,
         "expired": expired,
+        "trail": trail,
     }
 
 
@@ -133,12 +188,12 @@ def validate_cycle(cycle) -> list[str]:
 
 
 def cycle_batch(cycles, now) -> dict:
-    """Finalize several cycles independently and key results by cycle id."""
+    """Finalize several cycles independently and key results by cycle id.
+
+    Each cycle is finalized from its own decisions only; decisions never
+    leak from one batch member to another.
+    """
     results = {}
-    carried = {}
     for cycle in cycles:
-        view = dict(cycle)
-        view["decisions"] = {**carried, **(cycle.get("decisions") or {})}
-        carried = view["decisions"]
-        results[cycle.get("id")] = finalize(view, now)
+        results[cycle.get("id")] = finalize(cycle, now)
     return {"cycles": results}

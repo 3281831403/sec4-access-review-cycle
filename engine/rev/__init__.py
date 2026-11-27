@@ -8,6 +8,7 @@ from .cycle import (
     decide,
     finalize,
     is_expired,
+    record_decision,
     validate_cycle,
 )
 
@@ -19,5 +20,6 @@ __all__ = [
     "decide",
     "finalize",
     "is_expired",
+    "record_decision",
     "validate_cycle",
 ]
